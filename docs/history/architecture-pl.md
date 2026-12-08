@@ -1,6 +1,6 @@
 # SeriousPuck - założenia projektu
 
-> Pierwotny opis projektu (po polsku). Sprzęt zmienił się na płytki Seeed XIAO (nRF52840 + RP2040), aktualne piny i połączenia są w [wiring.md](wiring.md), części w [parts.md](parts.md), stan prac w [README](../README.md).
+> **Dokument historyczny.** Pierwotny opis projektu z 2025 r., zachowany dla kontekstu decyzji (zasilanie, PCB, audio). Sprzęt zmienił się na płytki Seeed XIAO (nRF52840 + RP2040), a opisany tu protokół UART i etapy są nieaktualne. Obowiązują: [wiring.md](../wiring.md), [parts.md](../parts.md), [protocol.md](../protocol.md), stan prac w [README](../../README.md).
 
 ## Cel projektu
 

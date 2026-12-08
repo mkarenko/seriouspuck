@@ -1,0 +1,532 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 34e55cc0..9757e5eb 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -323,6 +323,23 @@ ${PROTO_OUTPUT_DIR}/config.pb.c
+ 
+ set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME ${PROJECT_NAME}_${CMAKE_PROJECT_VERSION}_${GP2040_BOARDCONFIG})
+ 
++# SeriousPuck: UART receiver add-on and the portable protocol/mapper from the seriouspuck repository.
++if(NOT DEFINED SERIOUSPUCK_ROOT AND DEFINED ENV{SERIOUSPUCK_ROOT})
++  set(SERIOUSPUCK_ROOT $ENV{SERIOUSPUCK_ROOT})
++endif()
++if(SERIOUSPUCK_ROOT)
++  message(STATUS "SeriousPuck sources: ${SERIOUSPUCK_ROOT}")
++  target_sources(${PROJECT_NAME} PRIVATE
++    ${SERIOUSPUCK_ROOT}/firmware/common/src/protocol.cpp
++    ${SERIOUSPUCK_ROOT}/firmware/rp2040/src/mapper.cpp
++    ${SERIOUSPUCK_ROOT}/firmware/rp2040/gp2040ce/seriouspuck_addon.cpp)
++  target_include_directories(${PROJECT_NAME} PRIVATE
++    ${SERIOUSPUCK_ROOT}/firmware/common/include
++    ${SERIOUSPUCK_ROOT}/firmware/rp2040/include
++    ${SERIOUSPUCK_ROOT}/firmware/rp2040/gp2040ce)
++  target_compile_definitions(${PROJECT_NAME} PRIVATE SERIOUSPUCK_BUILD=1)
++endif()
++
+ pico_set_program_name(GP2040-CE "GP2040-CE")
+ pico_set_program_version(GP2040-CE ${GIT_REPO_VERSION})
+ 
+diff --git a/headers/addons/keyboard_host.h b/headers/addons/keyboard_host.h
+index 830166a2..f57f02dc 100644
+--- a/headers/addons/keyboard_host.h
++++ b/headers/addons/keyboard_host.h
+@@ -44,6 +44,18 @@
+ #define KEYBOARD_HOST_MOUSE_DEADZONE 20
+ #endif
+ 
++#ifndef KEYBOARD_HOST_MOUSE_LEFT
++#define KEYBOARD_HOST_MOUSE_LEFT 0
++#endif
++
++#ifndef KEYBOARD_HOST_MOUSE_MIDDLE
++#define KEYBOARD_HOST_MOUSE_MIDDLE 0
++#endif
++
++#ifndef KEYBOARD_HOST_MOUSE_RIGHT
++#define KEYBOARD_HOST_MOUSE_RIGHT 0
++#endif
++
+ #ifndef KEYBOARD_HOST_MOUSE_MOVEMENT
+ #define KEYBOARD_HOST_MOUSE_MOVEMENT 0
+ #endif
+diff --git a/proto/config.proto b/proto/config.proto
+index 2dfcd62b..162b9d05 100644
+--- a/proto/config.proto
++++ b/proto/config.proto
+@@ -967,6 +967,24 @@ message HETriggerOptions
+     repeated HETriggerMux muxes = 15 [(nanopb).max_count = 4];
+ }
+ 
++message SeriousPuckOptions
++{
++    optional uint32 gyroMode = 1;
++    optional uint32 gyroHorizontalAxis = 2;
++    optional uint32 gyroSensitivity = 3;
++    optional uint32 gyroCurve = 4;
++    optional uint32 gyroDeadzone = 5;
++    optional uint32 gyroSmoothing = 6;
++    optional bool gyroInvertX = 7;
++    optional bool gyroInvertY = 8;
++    optional uint32 paddleL4 = 9;
++    optional uint32 paddleL5 = 10;
++    optional uint32 paddleR4 = 11;
++    optional uint32 paddleR5 = 12;
++    optional bool leftPadStick = 13;
++    optional bool rightPadStick = 14;
++}
++
+ message AddonOptions
+ {
+     optional BootselButtonOptions bootselButtonOptions = 1;
+@@ -1001,6 +1019,7 @@ message AddonOptions
+     optional HETriggerOptions heTriggerOptions = 30;
+     optional ProfileSliderOptions profileSliderOptions = 31;
+     optional AnalogADS1115Options analogADS1115Options = 32;
++    optional SeriousPuckOptions seriousPuckOptions = 33;
+ }
+ 
+ message MigrationHistory
+diff --git a/src/config_utils.cpp b/src/config_utils.cpp
+index efb39b0a..fbd15f75 100644
+--- a/src/config_utils.cpp
++++ b/src/config_utils.cpp
+@@ -1339,14 +1339,61 @@ void ConfigUtils::initUnsetPropertiesWithDefaults(Config& config)
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyLeftStickDown, KEY_LEFT_STICK_DOWN);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyLeftStickLeft, KEY_LEFT_STICK_LEFT);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyLeftStickRight, KEY_LEFT_STICK_RIGHT);
+-    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseLeft, 0);
+-    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseMiddle, 0);
+-    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseRight, 0);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseLeft, KEYBOARD_HOST_MOUSE_LEFT);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseMiddle, KEYBOARD_HOST_MOUSE_MIDDLE);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseRight, KEYBOARD_HOST_MOUSE_RIGHT);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, movementMode, KEYBOARD_HOST_MOUSE_MOVEMENT);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseSensitivity, KEYBOARD_HOST_MOUSE_SENSITIVITY);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseDeadzone, KEYBOARD_HOST_MOUSE_DEADZONE);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseCurve, KEYBOARD_HOST_MOUSE_CURVE);
+     INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseSmoothing, KEYBOARD_HOST_MOUSE_SMOOTHING);
+ 
++    // addonOptions.seriousPuckOptions (Steam Controller over the SeriousPuck UART)
++#ifndef SERIOUSPUCK_GYRO_MODE
++#define SERIOUSPUCK_GYRO_MODE 3  // 0 off, 1 always, 2 right pad touch, 3 aim (LT)
++#endif
++#ifndef SERIOUSPUCK_GYRO_HORIZONTAL_AXIS
++#define SERIOUSPUCK_GYRO_HORIZONTAL_AXIS 0  // 0 yaw, 1 roll
++#endif
++#ifndef SERIOUSPUCK_GYRO_SENSITIVITY
++#define SERIOUSPUCK_GYRO_SENSITIVITY 10  // full stick at 3600 / sensitivity deg/s
++#endif
++#ifndef SERIOUSPUCK_GYRO_CURVE
++#define SERIOUSPUCK_GYRO_CURVE 70
++#endif
++#ifndef SERIOUSPUCK_GYRO_DEADZONE
++#define SERIOUSPUCK_GYRO_DEADZONE 20
++#endif
++#ifndef SERIOUSPUCK_GYRO_SMOOTHING
++#define SERIOUSPUCK_GYRO_SMOOTHING 70
++#endif
++#ifndef SERIOUSPUCK_PADDLE_L4
++#define SERIOUSPUCK_PADDLE_L4 0
++#endif
++#ifndef SERIOUSPUCK_PADDLE_L5
++#define SERIOUSPUCK_PADDLE_L5 0
++#endif
++#ifndef SERIOUSPUCK_PADDLE_R4
++#define SERIOUSPUCK_PADDLE_R4 0
++#endif
++#ifndef SERIOUSPUCK_PADDLE_R5
++#define SERIOUSPUCK_PADDLE_R5 0
++#endif
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroMode, SERIOUSPUCK_GYRO_MODE);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroHorizontalAxis, SERIOUSPUCK_GYRO_HORIZONTAL_AXIS);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroSensitivity, SERIOUSPUCK_GYRO_SENSITIVITY);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroCurve, SERIOUSPUCK_GYRO_CURVE);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroDeadzone, SERIOUSPUCK_GYRO_DEADZONE);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroSmoothing, SERIOUSPUCK_GYRO_SMOOTHING);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroInvertX, false);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, gyroInvertY, false);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, paddleL4, SERIOUSPUCK_PADDLE_L4);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, paddleL5, SERIOUSPUCK_PADDLE_L5);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, paddleR4, SERIOUSPUCK_PADDLE_R4);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, paddleR5, SERIOUSPUCK_PADDLE_R5);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, leftPadStick, true);
++    INIT_UNSET_PROPERTY(config.addonOptions.seriousPuckOptions, rightPadStick, true);
++
+     // addonOptions.focusModeOptions
+     INIT_UNSET_PROPERTY(config.addonOptions.focusModeOptions, enabled, !!FOCUS_MODE_ENABLED);
+     INIT_UNSET_PROPERTY(config.addonOptions.focusModeOptions, pin, -1);
+diff --git a/src/drivers/xbone/XBOneDriver.cpp b/src/drivers/xbone/XBOneDriver.cpp
+index 4a52512a..04aec6c7 100644
+--- a/src/drivers/xbone/XBOneDriver.cpp
++++ b/src/drivers/xbone/XBOneDriver.cpp
+@@ -523,8 +523,9 @@ bool XBOneDriver::process(Gamepad * gamepad) {
+ 
+     if (gamepad->hasAnalogTriggers)
+     {
+-        newInputReport.leftTrigger = gamepad->pressedL2() ? 0x03FF : gamepad->state.lt;
+-        newInputReport.rightTrigger = gamepad->pressedR2() ? 0x03FF : gamepad->state.rt;
++        // state.lt/rt are 0..255, the GIP report is 10-bit: scale so a full pull reads 0x3FF
++        newInputReport.leftTrigger = gamepad->pressedL2() ? 0x03FF : (gamepad->state.lt * 0x03FF) / 0xFF;
++        newInputReport.rightTrigger = gamepad->pressedR2() ? 0x03FF : (gamepad->state.rt * 0x03FF) / 0xFF;
+     }
+     else
+     {
+diff --git a/src/gp2040.cpp b/src/gp2040.cpp
+index f869638a..5f728acd 100644
+--- a/src/gp2040.cpp
++++ b/src/gp2040.cpp
+@@ -20,6 +20,9 @@
+ #include "addons/dualdirectional.h"
+ #include "addons/tilt.h"
+ #include "addons/keyboard_host.h"
++#if SERIOUSPUCK_BUILD
++#include "seriouspuck_addon.h"
++#endif
+ #include "addons/i2canalog1115.h"
+ #include "addons/i2canalog1219.h"
+ #include "addons/reverse.h"
+@@ -104,6 +107,10 @@ void GP2040::setup() {
+ 	// Setup Add-ons
+ 	addons.LoadUSBAddon(new KeyboardHostAddon());
+ 	addons.LoadUSBAddon(new GamepadUSBHostAddon());
++#if SERIOUSPUCK_BUILD
++	// after the keyboard host, so a connected Steam Controller drives the sticks
++	addons.LoadAddon(new SeriousPuckAddon());
++#endif
+ 	addons.LoadAddon(new AnalogInput());
+ 	addons.LoadAddon(new HETriggerAddon());
+ 	addons.LoadAddon(new BootselButtonAddon());
+diff --git a/src/webconfig.cpp b/src/webconfig.cpp
+index 7a0b1272..53a724ab 100644
+--- a/src/webconfig.cpp
++++ b/src/webconfig.cpp
+@@ -2292,6 +2292,22 @@ std::string setAddonOptions()
+     docToValue(keyboardHostOptions.mouseSmoothing, doc, "keyboardHostMouseSmoothing");
+     docToValue(keyboardHostOptions.movementMode, doc, "keyboardHostMouseMovement");
+ 
++    SeriousPuckOptions& seriousPuckOptions = Storage::getInstance().getAddonOptions().seriousPuckOptions;
++    docToValue(seriousPuckOptions.gyroMode, doc, "seriousPuckGyroMode");
++    docToValue(seriousPuckOptions.gyroHorizontalAxis, doc, "seriousPuckGyroHorizontalAxis");
++    docToValue(seriousPuckOptions.gyroSensitivity, doc, "seriousPuckGyroSensitivity");
++    docToValue(seriousPuckOptions.gyroCurve, doc, "seriousPuckGyroCurve");
++    docToValue(seriousPuckOptions.gyroDeadzone, doc, "seriousPuckGyroDeadzone");
++    docToValue(seriousPuckOptions.gyroSmoothing, doc, "seriousPuckGyroSmoothing");
++    docToValue(seriousPuckOptions.gyroInvertX, doc, "seriousPuckGyroInvertX");
++    docToValue(seriousPuckOptions.gyroInvertY, doc, "seriousPuckGyroInvertY");
++    docToValue(seriousPuckOptions.paddleL4, doc, "seriousPuckPaddleL4");
++    docToValue(seriousPuckOptions.paddleL5, doc, "seriousPuckPaddleL5");
++    docToValue(seriousPuckOptions.paddleR4, doc, "seriousPuckPaddleR4");
++    docToValue(seriousPuckOptions.paddleR5, doc, "seriousPuckPaddleR5");
++    docToValue(seriousPuckOptions.leftPadStick, doc, "seriousPuckLeftPadStick");
++    docToValue(seriousPuckOptions.rightPadStick, doc, "seriousPuckRightPadStick");
++
+     GamepadUSBHostOptions& gamepadUSBHostOptions = Storage::getInstance().getAddonOptions().gamepadUSBHostOptions;
+     docToValue(gamepadUSBHostOptions.enabled, doc, "GamepadUSBHostAddonEnabled");
+ 
+@@ -2800,6 +2816,22 @@ std::string getAddonOptions()
+     writeDoc(doc, "keyboardHostMouseSmoothing", keyboardHostOptions.mouseSmoothing);
+     writeDoc(doc, "keyboardHostMouseMovement", keyboardHostOptions.movementMode);
+ 
++    const SeriousPuckOptions& seriousPuckOptions = Storage::getInstance().getAddonOptions().seriousPuckOptions;
++    writeDoc(doc, "seriousPuckGyroMode", seriousPuckOptions.gyroMode);
++    writeDoc(doc, "seriousPuckGyroHorizontalAxis", seriousPuckOptions.gyroHorizontalAxis);
++    writeDoc(doc, "seriousPuckGyroSensitivity", seriousPuckOptions.gyroSensitivity);
++    writeDoc(doc, "seriousPuckGyroCurve", seriousPuckOptions.gyroCurve);
++    writeDoc(doc, "seriousPuckGyroDeadzone", seriousPuckOptions.gyroDeadzone);
++    writeDoc(doc, "seriousPuckGyroSmoothing", seriousPuckOptions.gyroSmoothing);
++    writeDoc(doc, "seriousPuckGyroInvertX", seriousPuckOptions.gyroInvertX);
++    writeDoc(doc, "seriousPuckGyroInvertY", seriousPuckOptions.gyroInvertY);
++    writeDoc(doc, "seriousPuckPaddleL4", seriousPuckOptions.paddleL4);
++    writeDoc(doc, "seriousPuckPaddleL5", seriousPuckOptions.paddleL5);
++    writeDoc(doc, "seriousPuckPaddleR4", seriousPuckOptions.paddleR4);
++    writeDoc(doc, "seriousPuckPaddleR5", seriousPuckOptions.paddleR5);
++    writeDoc(doc, "seriousPuckLeftPadStick", seriousPuckOptions.leftPadStick);
++    writeDoc(doc, "seriousPuckRightPadStick", seriousPuckOptions.rightPadStick);
++
+     const GamepadUSBHostOptions& gamepadUSBHostOptions = Storage::getInstance().getAddonOptions().gamepadUSBHostOptions;
+     writeDoc(doc, "GamepadUSBHostAddonEnabled", gamepadUSBHostOptions.enabled);
+ 
+diff --git a/www/src/Addons/SeriousPuck.tsx b/www/src/Addons/SeriousPuck.tsx
+new file mode 100644
+index 00000000..ab9721e4
+--- /dev/null
++++ b/www/src/Addons/SeriousPuck.tsx
+@@ -0,0 +1,215 @@
++import { useTranslation } from 'react-i18next';
++import { Form, FormCheck } from 'react-bootstrap';
++import * as yup from 'yup';
++
++import Section from '../Components/Section';
++import FormSelect from '../Components/FormSelect';
++import { AddonPropTypes } from '../Pages/AddonsConfigPage';
++
++// Steam Controller (SeriousPuck UART add-on): gyro as right stick, trackpads, back buttons.
++
++const GYRO_MODES = [
++	{ labelKey: 'seriouspuck-gyro-mode-off', value: 0 },
++	{ labelKey: 'seriouspuck-gyro-mode-always', value: 1 },
++	{ labelKey: 'seriouspuck-gyro-mode-rpad', value: 2 },
++	{ labelKey: 'seriouspuck-gyro-mode-aim', value: 3 },
++];
++
++// GP2040-CE button masks (buttons in bits 0-15, D-pad in bits 16-19), Xbox names.
++const PADDLE_OPTIONS = [
++	{ label: '-', value: 0 },
++	{ label: 'A (B1)', value: 1 << 0 },
++	{ label: 'B (B2)', value: 1 << 1 },
++	{ label: 'X (B3)', value: 1 << 2 },
++	{ label: 'Y (B4)', value: 1 << 3 },
++	{ label: 'LB (L1)', value: 1 << 4 },
++	{ label: 'RB (R1)', value: 1 << 5 },
++	{ label: 'LT (L2)', value: 1 << 6 },
++	{ label: 'RT (R2)', value: 1 << 7 },
++	{ label: 'View (S1)', value: 1 << 8 },
++	{ label: 'Menu (S2)', value: 1 << 9 },
++	{ label: 'LS click (L3)', value: 1 << 10 },
++	{ label: 'RS click (R3)', value: 1 << 11 },
++	{ label: 'Xbox (A1)', value: 1 << 12 },
++	{ label: 'D-pad Up', value: 1 << 16 },
++	{ label: 'D-pad Down', value: 1 << 17 },
++	{ label: 'D-pad Left', value: 1 << 18 },
++	{ label: 'D-pad Right', value: 1 << 19 },
++];
++
++const PADDLES = [
++	{ name: 'seriousPuckPaddleL4', label: 'L4' },
++	{ name: 'seriousPuckPaddleL5', label: 'L5' },
++	{ name: 'seriousPuckPaddleR4', label: 'R4' },
++	{ name: 'seriousPuckPaddleR5', label: 'R5' },
++] as const;
++
++export const seriousPuckScheme = {
++	seriousPuckGyroMode: yup.number().min(0).max(3),
++	seriousPuckGyroHorizontalAxis: yup.number().min(0).max(1),
++	seriousPuckGyroSensitivity: yup.number().min(1).max(100),
++	seriousPuckGyroCurve: yup.number().min(20).max(200),
++	seriousPuckGyroDeadzone: yup.number().min(0).max(60),
++	seriousPuckGyroSmoothing: yup.number().min(0).max(100),
++	seriousPuckPaddleL4: yup.number(),
++	seriousPuckPaddleL5: yup.number(),
++	seriousPuckPaddleR4: yup.number(),
++	seriousPuckPaddleR5: yup.number(),
++};
++
++export const seriousPuckState = {
++	seriousPuckGyroMode: 3,
++	seriousPuckGyroHorizontalAxis: 0,
++	seriousPuckGyroSensitivity: 10,
++	seriousPuckGyroCurve: 70,
++	seriousPuckGyroDeadzone: 20,
++	seriousPuckGyroSmoothing: 70,
++	seriousPuckGyroInvertX: 0,
++	seriousPuckGyroInvertY: 0,
++	seriousPuckPaddleL4: 0,
++	seriousPuckPaddleL5: 0,
++	seriousPuckPaddleR4: 0,
++	seriousPuckPaddleR5: 0,
++	seriousPuckLeftPadStick: 1,
++	seriousPuckRightPadStick: 1,
++};
++
++const SeriousPuck = ({ values, handleChange, setFieldValue }: AddonPropTypes) => {
++	const { t } = useTranslation();
++	const toggle = (name: keyof typeof seriousPuckState) =>
++		setFieldValue(name, values[name] ? 0 : 1);
++	const range = (
++		name: keyof typeof seriousPuckState,
++		labelKey: string,
++		min: number,
++		max: number,
++		suffix = '',
++	) => (
++		<div className="col-sm-12 mb-2">
++			<Form.Label>{`${t(labelKey)}: ${values[name]}${suffix}`}</Form.Label>
++			<Form.Range
++				name={name}
++				id={name}
++				min={min}
++				max={max}
++				step={1}
++				value={Number(values[name])}
++				onChange={handleChange}
++			/>
++		</div>
++	);
++
++	return (
++		<Section title={t('AddonsConfig:seriouspuck-header-text')}>
++			<div className="alert alert-info" role="alert">
++				{t('AddonsConfig:seriouspuck-sub-header-text')}
++			</div>
++			<div className="row mb-3">
++				<FormSelect
++					label={t('AddonsConfig:seriouspuck-gyro-mode')}
++					name="seriousPuckGyroMode"
++					className="form-select-sm"
++					groupClassName="col-sm-4 mb-3"
++					value={values.seriousPuckGyroMode}
++					onChange={(e) =>
++						setFieldValue('seriousPuckGyroMode', parseInt(e.target.value))
++					}
++				>
++					{GYRO_MODES.map((o) => (
++						<option key={`seriousPuckGyroMode-${o.value}`} value={o.value}>
++							{t(`AddonsConfig:${o.labelKey}`)}
++						</option>
++					))}
++				</FormSelect>
++				<FormSelect
++					label={t('AddonsConfig:seriouspuck-gyro-axis')}
++					name="seriousPuckGyroHorizontalAxis"
++					className="form-select-sm"
++					groupClassName="col-sm-4 mb-3"
++					value={values.seriousPuckGyroHorizontalAxis}
++					onChange={(e) =>
++						setFieldValue(
++							'seriousPuckGyroHorizontalAxis',
++							parseInt(e.target.value),
++						)
++					}
++				>
++					<option value={0}>{t('AddonsConfig:seriouspuck-gyro-axis-yaw')}</option>
++					<option value={1}>{t('AddonsConfig:seriouspuck-gyro-axis-roll')}</option>
++				</FormSelect>
++			</div>
++			{range(
++				'seriousPuckGyroSensitivity',
++				'AddonsConfig:seriouspuck-gyro-sensitivity',
++				1,
++				100,
++			)}
++			{range('seriousPuckGyroCurve', 'AddonsConfig:seriouspuck-gyro-curve', 20, 200, '%')}
++			{range(
++				'seriousPuckGyroDeadzone',
++				'AddonsConfig:seriouspuck-gyro-deadzone',
++				0,
++				60,
++				'%',
++			)}
++			{range(
++				'seriousPuckGyroSmoothing',
++				'AddonsConfig:seriouspuck-gyro-smoothing',
++				0,
++				100,
++				'%',
++			)}
++			<div className="d-flex gap-4 mb-3">
++				<FormCheck
++					label={t('AddonsConfig:seriouspuck-gyro-invert-x')}
++					type="switch"
++					id="seriousPuckGyroInvertX"
++					checked={Boolean(values.seriousPuckGyroInvertX)}
++					onChange={() => toggle('seriousPuckGyroInvertX')}
++				/>
++				<FormCheck
++					label={t('AddonsConfig:seriouspuck-gyro-invert-y')}
++					type="switch"
++					id="seriousPuckGyroInvertY"
++					checked={Boolean(values.seriousPuckGyroInvertY)}
++					onChange={() => toggle('seriousPuckGyroInvertY')}
++				/>
++				<FormCheck
++					label={t('AddonsConfig:seriouspuck-left-pad-stick')}
++					type="switch"
++					id="seriousPuckLeftPadStick"
++					checked={Boolean(values.seriousPuckLeftPadStick)}
++					onChange={() => toggle('seriousPuckLeftPadStick')}
++				/>
++				<FormCheck
++					label={t('AddonsConfig:seriouspuck-right-pad-stick')}
++					type="switch"
++					id="seriousPuckRightPadStick"
++					checked={Boolean(values.seriousPuckRightPadStick)}
++					onChange={() => toggle('seriousPuckRightPadStick')}
++				/>
++			</div>
++			<div className="row">
++				{PADDLES.map((p) => (
++					<FormSelect
++						key={p.name}
++						label={`${t('AddonsConfig:seriouspuck-paddle')} ${p.label}`}
++						name={p.name}
++						className="form-select-sm"
++						groupClassName="col-sm-3 mb-3"
++						value={values[p.name]}
++						onChange={(e) => setFieldValue(p.name, parseInt(e.target.value))}
++					>
++						{PADDLE_OPTIONS.map((o) => (
++							<option key={`${p.name}-${o.value}`} value={o.value}>
++								{o.label}
++							</option>
++						))}
++					</FormSelect>
++				))}
++			</div>
++		</Section>
++	);
++};
++
++export default SeriousPuck;
+diff --git a/www/src/Locales/en/AddonsConfig.jsx b/www/src/Locales/en/AddonsConfig.jsx
+index dbfd5150..654ed525 100644
+--- a/www/src/Locales/en/AddonsConfig.jsx
++++ b/www/src/Locales/en/AddonsConfig.jsx
+@@ -208,4 +208,23 @@ export default {
+ 	'tg16-extension-data-pin2-label': 'Data GPIO Pin 2 (D_SELECT)',
+ 	'tg16-extension-data-pin3-label': 'Data GPIO Pin 3 (L_RUN)',
+ 	'tg16-extension-desc-header': 'PC Engine/TurboGrafx-16 Extension Mapping',
++	'seriouspuck-header-text': 'SeriousPuck (Steam Controller)',
++	'seriouspuck-sub-header-text': 'Gyro moves the right stick like a mouse. Lay the controller still for a second after it connects: that sets the gyro zero point.',
++	'seriouspuck-gyro-mode': 'Gyro active',
++	'seriouspuck-gyro-mode-off': 'Off',
++	'seriouspuck-gyro-mode-always': 'Always',
++	'seriouspuck-gyro-mode-rpad': 'While touching the right trackpad',
++	'seriouspuck-gyro-mode-aim': 'While aiming (LT pressed)',
++	'seriouspuck-gyro-axis': 'Horizontal gyro axis',
++	'seriouspuck-gyro-axis-yaw': 'Yaw (turn left/right)',
++	'seriouspuck-gyro-axis-roll': 'Roll (tilt left/right)',
++	'seriouspuck-gyro-sensitivity': 'Gyro sensitivity (full stick at 3600/value deg/s)',
++	'seriouspuck-gyro-curve': 'Gyro curve (100 = linear, lower = more response to small movements)',
++	'seriouspuck-gyro-deadzone': 'Gyro game deadzone offset',
++	'seriouspuck-gyro-smoothing': 'Gyro smoothing (0 = fastest, higher = smoother)',
++	'seriouspuck-gyro-invert-x': 'Invert gyro X',
++	'seriouspuck-gyro-invert-y': 'Invert gyro Y',
++	'seriouspuck-left-pad-stick': 'Left trackpad = left stick',
++	'seriouspuck-right-pad-stick': 'Right trackpad = right stick',
++	'seriouspuck-paddle': 'Back button',
+ };
+diff --git a/www/src/Pages/AddonsConfigPage.tsx b/www/src/Pages/AddonsConfigPage.tsx
+index 0a5314d7..0f79dc87 100644
+--- a/www/src/Pages/AddonsConfigPage.tsx
++++ b/www/src/Pages/AddonsConfigPage.tsx
+@@ -71,6 +71,10 @@ import ReactiveLED, {
+ 	reactiveLEDState,
+ } from '../Addons/ReactiveLED';
+ import TG16, { tg16State } from '../Addons/TG16';
++import SeriousPuck, {
++	seriousPuckScheme,
++	seriousPuckState,
++} from '../Addons/SeriousPuck';
+ import HETrigger, {
+ 	HETriggerScheme,
+ 	HETriggerState,
+@@ -107,6 +111,7 @@ const schema = yup.object().shape({
+ 	...reactiveLEDScheme,
+ 	...gamepadUSBHostScheme,
+ 	...HETriggerScheme,
++	...seriousPuckScheme,
+ });
+ 
+ export const DEFAULT_VALUES = {
+@@ -134,9 +139,11 @@ export const DEFAULT_VALUES = {
+ 	...reactiveLEDState,
+ 	...gamepadUSBHostState,
+ 	...HETriggerState,
++	...seriousPuckState,
+ } as const;
+ 
+ const ADDONS = [
++	SeriousPuck,
+ 	Bootsel,
+ 	OnBoardLed,
+ 	Analog,

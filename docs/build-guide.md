@@ -1,69 +1,68 @@
 # Build guide
 
+How to build the firmware from source. To put the boards together and flash them, see [assembly.md](assembly.md). Parts: [parts.md](parts.md). Wiring: [wiring.md](wiring.md).
+
 ![wiring](images/wiring-diagram.png)
 
-Two things can be built from this repository:
+## 1. Tools
 
-1. **RP2040-only adapter** (works today): original Xbox pad as the auth device, plus keyboard and mouse through a USB hub. Needs only the RP2040 board. Steps 1-4.
-2. **Steam Controller adapter** (planned): adds the nRF52840 with OpenPuck and the UART bridge. Steps 1-6; the OpenPuck part and the bridge are not built or tested yet.
+- `git`, `cmake`, `arm-none-eabi-gcc`, `python3`, `node` + `npm` (GP2040-CE builds its web config)
+- `arduino-cli` with the Adafruit nRF52 core (the Arduino IDE 2 ships `arduino-cli` too):
 
-Parts: [parts.md](parts.md). Wiring: [wiring.md](wiring.md).
+  ```sh
+  arduino-cli core install adafruit:nrf52 --additional-urls https://adafruit.github.io/arduino-board-index/package_adafruit_index.json
+  ```
 
-## 1. Get the sources
+- `adafruit-nrfutil` on `PATH` (the Adafruit core's build recipe calls it), e.g. in a venv:
 
-Clone this repository and, next to it, the two upstream projects at the pinned commits (see the README, "Upstream sources"):
+  ```sh
+  python3 -m venv ~/.local/share/adafruit-nrfutil-venv
+  ~/.local/share/adafruit-nrfutil-venv/bin/pip install adafruit-nrfutil
+  ln -s ~/.local/share/adafruit-nrfutil-venv/bin/adafruit-nrfutil ~/.local/bin/
+  ```
+
+## 2. Sources
 
 ```sh
-git clone https://github.com/OpenStickCommunity/GP2040-CE.git
-git -C GP2040-CE checkout 069d3108216c50f704601177e7cf850760ece68d
-git -C GP2040-CE submodule update --init --recursive
-git -C GP2040-CE apply ../seriouspuck/patches/gp2040-ce-keyboard-left-stick.patch   # keyboard left stick + better mouse
+tools/clone-upstream.sh
 ```
 
-## 2. Flash GP2040-CE on the RP2040
+Clones GP2040-CE, OpenPuck and pico-sdk next to this repository at the commits in [`upstream.lock`](../upstream.lock), resets them to those commits and applies [`patches/`](../patches/). The upstream checkouts are build workspaces: re-running the script discards changes made in them.
 
-1. Build GP2040-CE from your `GP2040-CE` checkout (Pico SDK 2.3.1 or newer) for your board: `WaveshareZero` for the RP2040-Zero, `SeeedXIAORP2040` for the XIAO RP2040 (only the RP2040-Zero build was tested; the patch does not depend on the board). Release `.uf2` files of upstream GP2040-CE work too, but they do not have the keyboard and mouse patch.
-2. Hold BOOT while plugging in the USB-C cable and copy the `.uf2` to the `RPI-RP2` drive. The board reboots by itself.
-3. Wait until the file is fully written before unplugging. An incomplete write leaves holes in the flash and the web config then fails to load (browser error `ERR_CONTENT_DECODING_FAILED`); just flash the file again.
+## 3. Build
 
-## 3. Configure GP2040-CE (web config)
+```sh
+tools/build-firmware.sh          # everything; or: rp2040 / nrf
+```
 
-The web config is at http://192.168.7.1 while the board runs in config mode. Enter it by holding **S2 + B3 + B4 for 4 seconds** (see [wiring.md](wiring.md) for the keyboard variant), or by holding the S2 pin to GND while plugging in. The board has to be plugged into a computer, not the console.
+Output in `dist/`:
 
-| Where | Setting |
+| File | Board |
 | --- | --- |
-| Settings -> Input Mode | **Xbox One** (not XInput, which is only for Xbox 360) |
-| Configuration -> Peripheral Mapping -> USB Host | enabled, D+ = GP26 on the XIAO (GP0 on the RP2040-Zero), D- is the next GPIO, Enable 5V unset |
-| Configuration -> Pin Mapping | the pins used by the USB host and the UART empty. The RP2040-Zero config maps S1/S2 to GP0/GP1; the XIAO config maps D-pad directions to GP26/GP27 and S1 to GP1. The host pins then show as "Assigned to addon" |
-| Configuration -> Add-ons | **Keyboard/Mouse Host** enabled, **Gamepad USB Host** disabled (incompatible with Keyboard/Mouse Host and not needed for auth) |
+| `seriouspuck-rp2040-xiao.uf2` | XIAO RP2040: GP2040-CE + keyboard/mouse patch + SeriousPuck UART add-on, board config `SeriousPuckXIAO` |
+| `seriouspuck-nrf52840-xiao.uf2` | XIAO nRF52840: OpenPuck + UART link |
+| `seriouspuck-nrf52840-xiao-uart-test.uf2` | same, sending a synthetic controller (wiring test) |
+| `*-sd6.uf2` | the nRF files for a bootloader with SoftDevice S140 6.1.1 |
 
-Authentication needs nothing more: with Xbox One mode and the USB host enabled, GP2040-CE relays the console's challenge to the original controller plugged into the host.
+`ARDUINO_CLI`, `PICO_SDK_PATH` and `UPSTREAM_DIR` override the tool and checkout locations.
 
-Keyboard and mouse (with the patch): keys are mapped to pad buttons in the Keyboard/Mouse Host add-on; defaults are W/S/A/D = left stick, arrows = D-pad, Shift/Z/Ctrl/Alt = A/B/X/Y, C/Space = LB/RB, V/X = LT/RT, 5/1 = View/Menu, 9 = Guide. The mouse moves the right stick (Right Analog); map its buttons to pad buttons and tune **Mouse Sensitivity** and **Mouse Dead Zone Offset** to the game's dead zone.
+The first GP2040-CE build takes several minutes (it builds the web config and a protobuf generator); later builds are incremental.
 
-The settings survive a firmware flash. To go back to defaults flash a config-erase `.uf2` (it overwrites the last 32 KB of flash, `0x101F8000`).
+### Other RP2040 boards
 
-## 4. Test the RP2040-only adapter
+The RP2040-Zero prototype runs upstream GP2040-CE with the keyboard patch, board config `WaveshareZero`, configured in the web config (USB host D+ = GP0, Xbox One mode, Keyboard/Mouse Host on, Gamepad USB Host off). Authentication needs nothing more: with Xbox One mode and the USB host enabled, GP2040-CE relays the console's challenge to the original controller on the host port. A UART link on that board needs free UART pins and a board config like `SeriousPuckXIAO`.
 
-1. Plug the original pad into the USB-A socket (or a hub), plug the RP2040 into the console. The console should recognise a controller.
-2. Log in. After that the pad can be unplugged and the keyboard keeps working until the console sleeps or turns off; the pad is needed again after that.
-3. Add the keyboard, then the mouse, one at a time.
+## 4. Host tests
 
-## 5. Flash OpenPuck on the nRF52840 (planned)
+```sh
+cmake -S . -B build && cmake --build build && ctest --test-dir build
+```
 
-1. Install the Arduino IDE or arduino-cli with the Adafruit nRF52 core.
-2. Clone [OpenPuck](https://github.com/safijari/openpuck) (commit `2a1e54b`), open `OpenPuck/OpenPuck` and select a board matching the XIAO nRF52840 (the project default is `adafruit:nrf52:feather52840`; check the LED pins for the XIAO variant).
-3. Double-tap reset to enter the bootloader and upload. The board then shows up as a Steam Controller Puck (28de:1304) and pairs with the controller as described in the OpenPuck README.
-4. Do this **before** stacking, using the nRF52840's own USB-C.
+Covers the wire format and the mapper. `tools/sp_uart.py selftest` checks the Python side of the protocol against itself; it was cross-checked against the C++ decoder in both directions.
 
-OpenPuck has not been built for the XIAO nRF52840 yet.
+## Notes
 
-## 6. Solder the stack (planned)
-
-See [wiring.md](wiring.md): four connections between the boards (5V, GND, D6, D7) and four wires to the USB-A socket. Put the RP2040 at the bottom and the nRF52840 on top, about 8-9 mm apart. The nRF52840's USB-C stays unplugged.
-
-## Known unknowns
-
-- Seeed's wiki gives no voltage range for the 5V pad on the nRF52840 board.
-- The UART bridge, the Steam Controller mapping (gyro, touchpads, back buttons) and rumble are written as a library and a mapper (`firmware/`) but not integrated into the board firmware.
+- Settings survive a firmware flash. Board-config defaults only fill settings that were never saved; to go back to them flash a config-erase `.uf2` (it overwrites the last 32 KB of flash, `0x101F8000`).
+- An interrupted `.uf2` copy leaves holes in the flash; the web config then fails to load (browser error `ERR_CONTENT_DECODING_FAILED`). Copy the file again.
 - The mouse is an analog stick to the game, so precise aiming is not possible.
+- Seeed's wiki gives no voltage range for the 5V pad on the nRF52840 board; it is VBUS, fed with the console's 5V through the RP2040.

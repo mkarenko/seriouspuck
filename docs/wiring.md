@@ -13,7 +13,7 @@ Pad order is the standard XIAO layout (USB-C at the top): left column D0..D6, ri
 | GND | GND | common ground |
 | 5V | 5V | the nRF52840 is powered from the RP2040 |
 
-Do not connect 3V3 to 3V3. The nRF52840's own USB-C stays unplugged; the RP2040's USB-C goes to the console and powers both boards. The two boards are stacked with about 8-9 mm between them so the USB-C connectors do not collide.
+Do not connect 3V3 to 3V3. The nRF52840's own USB-C stays unplugged; the RP2040's USB-C goes to the console and powers both boards. The two boards are stacked on four header pins (5V, GND, D6, D7) with about 6-7 mm between them (the header plastic plus most of the long pin), enough for the USB-C plug in the RP2040. Step by step: [assembly.md](assembly.md).
 
 The UART pins in the nRF52840 firmware must be D6 = RX and D7 = TX because the pads are wired straight through.
 
@@ -38,4 +38,4 @@ Never touch the 5V pad and GND with a probe or a wire at the same time. The firs
 
 ## Web config without a button
 
-Hold S2 + B3 + B4 for 4 seconds to reboot into the web config (http://192.168.7.1). On a keyboard with the default Keyboard Host mapping that is the keys mapped to Menu, X and Y. If you cannot get in, hold the board's BOOT button while plugging it in and flash a config-erase UF2.
+Hold S2 + B3 + B4 for 4 seconds to reboot into the web config (http://192.168.7.1, board plugged into a computer). With the XIAO firmware that is **Menu + X + Y** on the Steam Controller, or **Esc + R + Tab** on a keyboard. S1 + B3 + B4 (**View + X + Y**, keyboard **M + R + Tab**) reboots into BOOTSEL for a firmware update. Fallback: short D2 (GP28) to GND while plugging in. If nothing works, hold the board's BOOT button while plugging it in and flash a config-erase UF2.

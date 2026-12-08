@@ -1,8 +1,8 @@
 diff --git a/headers/addons/keyboard_host.h b/headers/addons/keyboard_host.h
-index 11f38757..280e8d0a 100644
+index 11f38757..830166a2 100644
 --- a/headers/addons/keyboard_host.h
 +++ b/headers/addons/keyboard_host.h
-@@ -15,10 +15,27 @@
+@@ -15,10 +15,35 @@
  #define KEYBOARD_HOST_PIN_5V -1
  #endif
  
@@ -23,6 +23,14 @@ index 11f38757..280e8d0a 100644
  #define KEYBOARD_HOST_MOUSE_SENSITIVITY 50
  #endif
  
++#ifndef KEYBOARD_HOST_MOUSE_CURVE
++#define KEYBOARD_HOST_MOUSE_CURVE 70
++#endif
++
++#ifndef KEYBOARD_HOST_MOUSE_SMOOTHING
++#define KEYBOARD_HOST_MOUSE_SMOOTHING 70
++#endif
++
 +#ifndef KEYBOARD_HOST_MOUSE_DEADZONE
 +#define KEYBOARD_HOST_MOUSE_DEADZONE 20
 +#endif
@@ -31,7 +39,7 @@ index 11f38757..280e8d0a 100644
  #define KEYBOARD_HOST_MOUSE_MOVEMENT 0
  #endif
 diff --git a/headers/addons/keyboard_host_listener.h b/headers/addons/keyboard_host_listener.h
-index c1c8f3b2..4f24f1d5 100644
+index c1c8f3b2..6d4f280a 100644
 --- a/headers/addons/keyboard_host_listener.h
 +++ b/headers/addons/keyboard_host_listener.h
 @@ -60,6 +60,13 @@ private:
@@ -48,7 +56,7 @@ index c1c8f3b2..4f24f1d5 100644
      GamepadState _keyboard_host_state;
      bool _keyboard_host_mounted;
      uint8_t _keyboard_dev_addr;
-@@ -75,6 +82,14 @@ private:
+@@ -75,6 +82,16 @@ private:
      uint8_t mouseMovementMode;
      float mouseSensitivityScale;
      uint32_t mouseResetMS;
@@ -58,13 +66,15 @@ index c1c8f3b2..4f24f1d5 100644
 +    float mouseAccY = 0.0f;
 +    float mouseVelX = 0.0f;        // smoothed velocity in counts per millisecond
 +    float mouseVelY = 0.0f;
-+    uint32_t mouseLastUpdate = 0;
++    float mouseCurveExp = 0.7f;    // response curve exponent (< 1: more response for small movements)
++    float mouseAlpha = 0.37f;      // smoothing factor per nominal 4 ms update (1 = no smoothing)
++    uint32_t mouseLastUpdateUs = 0;
 +    void updateMouseStick();
      uint32_t lastMouseReport;
      int16_t joystickMid;
      int16_t mouseX;
 diff --git a/proto/config.proto b/proto/config.proto
-index d2843369..3a9b28ef 100644
+index d2843369..2dfcd62b 100644
 --- a/proto/config.proto
 +++ b/proto/config.proto
 @@ -103,6 +103,10 @@ message KeyboardMapping
@@ -78,27 +88,30 @@ index d2843369..3a9b28ef 100644
  
  }
  
-@@ -812,6 +816,7 @@ message KeyboardHostOptions
+@@ -812,6 +816,9 @@ message KeyboardHostOptions
      optional uint32 mouseRight = 7;
      optional uint32 mouseSensitivity = 8;
      optional MouseMovementMode movementMode = 9;
 +    optional uint32 mouseDeadzone = 10;
++    optional uint32 mouseCurve = 11;
++    optional uint32 mouseSmoothing = 12;
  }
  
  message GamepadUSBHostOptions
 diff --git a/src/addons/keyboard_host_listener.cpp b/src/addons/keyboard_host_listener.cpp
-index b16b8b60..5e795368 100644
+index b16b8b60..77c02350 100644
 --- a/src/addons/keyboard_host_listener.cpp
 +++ b/src/addons/keyboard_host_listener.cpp
-@@ -3,6 +3,7 @@
+@@ -3,6 +3,8 @@
  #include "storagemanager.h"
  #include "class/hid/hid_host.h"
  #include <algorithm>
 +#include <cmath>
++#include "pico/time.h"
  
  #define DEV_ADDR_NONE 0xFF
  #define MOUSE_SCALE_FACTOR (GAMEPAD_JOYSTICK_MID / 127)
-@@ -53,6 +54,14 @@ void KeyboardHostListener::setup() {
+@@ -53,6 +55,14 @@ void KeyboardHostListener::setup() {
    _keyboard_host_mapButtonA2.setKey(keyboardMapping.keyButtonA2);
    _keyboard_host_mapButtonA3.setKey(keyboardMapping.keyButtonA3);
    _keyboard_host_mapButtonA4.setKey(keyboardMapping.keyButtonA4);
@@ -113,12 +126,15 @@ index b16b8b60..5e795368 100644
  
    mouseLeftMapping = keyboardHostOptions.mouseLeft;
    mouseMiddleMapping = keyboardHostOptions.mouseMiddle;
-@@ -60,12 +69,19 @@ void KeyboardHostListener::setup() {
+@@ -60,12 +70,22 @@ void KeyboardHostListener::setup() {
    mouseSensitivity = keyboardHostOptions.mouseSensitivity;
    mouseMovementMode = keyboardHostOptions.movementMode;
    mouseSensitivityScale = mouseSensitivity / 10.0f;
 +  mouseDeadzone = std::min<uint32_t>(keyboardHostOptions.mouseDeadzone, 60);
-+  mouseLastUpdate = getMillis();
++  // curve 20..200 % -> exponent 0.2..2.0; smoothing 0..100 % -> alpha 1.0..0.1
++  mouseCurveExp = std::clamp<uint32_t>(keyboardHostOptions.mouseCurve, 20, 200) / 100.0f;
++  mouseAlpha = 1.0f - 0.9f * (std::min<uint32_t>(keyboardHostOptions.mouseSmoothing, 100) / 100.0f);
++  mouseLastUpdateUs = time_us_32();
    mouseResetMS = 16;
    lastMouseReport = getMillis() - mouseResetMS;
  
@@ -133,7 +149,7 @@ index b16b8b60..5e795368 100644
    _keyboard_host_mounted = false;
    _keyboard_dev_addr = DEV_ADDR_NONE;
    _keyboard_instance = 0;
-@@ -80,8 +96,62 @@ void KeyboardHostListener::setup() {
+@@ -80,8 +100,65 @@ void KeyboardHostListener::setup() {
    mouseActive = false;
  }
  
@@ -145,20 +161,23 @@ index b16b8b60..5e795368 100644
 +    return;
 +  }
 +
-+  const uint32_t now = getMillis();
-+  const uint32_t elapsed = now - mouseLastUpdate;
-+  if (elapsed < 4) {
++  // microsecond timing: millisecond windows alternate between 4 and 5 ms and make the speed jitter
++  const uint32_t now = time_us_32();
++  const uint32_t elapsedUs = now - mouseLastUpdateUs;
++  if (elapsedUs < 4000) {
 +    return; // update the stick at roughly 250 Hz
 +  }
-+  mouseLastUpdate = now;
++  mouseLastUpdateUs = now;
 +
-+  const float sampleX = mouseAccX / elapsed;
-+  const float sampleY = mouseAccY / elapsed;
++  const float elapsedMs = elapsedUs / 1000.0f;
++  const float sampleX = mouseAccX / elapsedMs;
++  const float sampleY = mouseAccY / elapsedMs;
 +  mouseAccX = 0.0f;
 +  mouseAccY = 0.0f;
 +
-+  // exponential smoothing: motion fades out smoothly instead of snapping to the centre
-+  const float alpha = 0.35f;
++  // exponential smoothing, specified per nominal 4 ms step and scaled to the real interval so a late
++  // update does not change the response: motion fades out instead of snapping to the centre
++  const float alpha = 1.0f - powf(1.0f - mouseAlpha, elapsedUs / 4000.0f);
 +  mouseVelX += alpha * (sampleX - mouseVelX);
 +  mouseVelY += alpha * (sampleY - mouseVelY);
 +
@@ -171,7 +190,7 @@ index b16b8b60..5e795368 100644
 +  float outY = 0.0f;
 +  if (magnitude > 0.03f) {
 +    float normalized = std::min(1.0f, magnitude / fullScale);
-+    float curved = powf(normalized, 0.7f); // more response for small movements
++    float curved = powf(normalized, mouseCurveExp);
 +    float dead = mouseDeadzone / 100.0f;
 +    float shaped = dead + (1.0f - dead) * curved;
 +    outX = (mouseVelX / magnitude) * shaped;
@@ -196,7 +215,7 @@ index b16b8b60..5e795368 100644
    if (_keyboard_host_mounted == true || _mouse_host_mounted == true) {
      gamepad->state.dpad     |= _keyboard_host_state.dpad;
      gamepad->state.dpadOriginal |= _keyboard_host_state.dpad;
-@@ -90,6 +160,11 @@ void KeyboardHostListener::process() {
+@@ -90,6 +167,11 @@ void KeyboardHostListener::process() {
      gamepad->state.ly       = _keyboard_host_state.ly;
      gamepad->state.rx       = _keyboard_host_state.rx;
      gamepad->state.ry       = _keyboard_host_state.ry;
@@ -208,7 +227,7 @@ index b16b8b60..5e795368 100644
      if (!gamepad->hasAnalogTriggers) {
          gamepad->state.lt       |= _keyboard_host_state.lt;
          gamepad->state.rt       |= _keyboard_host_state.rt;
-@@ -104,12 +179,6 @@ void KeyboardHostListener::process() {
+@@ -104,12 +186,6 @@ void KeyboardHostListener::process() {
          gamepad->auxState.sensors.mouse.y = mouseY;
          gamepad->auxState.sensors.mouse.z = mouseZ;
          mouseActive = false;
@@ -221,7 +240,7 @@ index b16b8b60..5e795368 100644
      }
    }
  }
-@@ -142,6 +211,11 @@ void KeyboardHostListener::unmount(uint8_t dev_addr) {
+@@ -142,6 +218,11 @@ void KeyboardHostListener::unmount(uint8_t dev_addr) {
          Gamepad *gamepad = Storage::getInstance().GetGamepad();
          gamepad->auxState.sensors.mouse.enabled = false;
          mouseButtons = 0;
@@ -233,7 +252,7 @@ index b16b8b60..5e795368 100644
          _mouse_host_mounted = false;
          _mouse_dev_addr = DEV_ADDR_NONE;
          _mouse_instance = 0;
-@@ -179,12 +253,8 @@ uint8_t KeyboardHostListener::getKeycodeFromModifier(uint8_t modifier) {
+@@ -179,12 +260,8 @@ uint8_t KeyboardHostListener::getKeycodeFromModifier(uint8_t modifier) {
  void KeyboardHostListener::preprocess_report()
  {
    // --- preprocess only select analog movements --- // (by Pelsin)
@@ -248,7 +267,7 @@ index b16b8b60..5e795368 100644
    } else {
      _keyboard_host_state.lx = joystickMid;
      _keyboard_host_state.ly = joystickMid;
-@@ -202,6 +272,7 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
+@@ -202,6 +279,7 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
    // move this preprocess dpad reset only to kbd_report (so as to not have it run on mouse input, by Fran89)
    _keyboard_host_state.dpad = 0;
    _keyboard_host_state.buttons = 0;
@@ -256,7 +275,7 @@ index b16b8b60..5e795368 100644
  
    // make this 14 instead of 7 to include modifier bitfields from hid_keyboard_modifier_bm_t
    for(uint8_t i=0; i<14; i++)
-@@ -218,6 +289,13 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
+@@ -218,6 +296,13 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
      }
      if ( keycode )
      {
@@ -270,7 +289,7 @@ index b16b8b60..5e795368 100644
        _keyboard_host_state.dpad |=
              ((keycode == _keyboard_host_mapDpadUp.key)    ? _keyboard_host_mapDpadUp.buttonMask : _keyboard_host_state.dpad)
            | ((keycode == _keyboard_host_mapDpadDown.key)  ? _keyboard_host_mapDpadDown.buttonMask : _keyboard_host_state.dpad)
-@@ -245,6 +323,11 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
+@@ -245,6 +330,11 @@ void KeyboardHostListener::process_kbd_report(uint8_t dev_addr, hid_keyboard_rep
          ;
      }
    }
@@ -282,7 +301,7 @@ index b16b8b60..5e795368 100644
  }
  
  uint16_t KeyboardHostListener::scaleMouseToJoystick(int8_t mouseVal) {
-@@ -274,13 +357,7 @@ void KeyboardHostListener::process_mouse_report(uint8_t dev_addr, hid_mouse_repo
+@@ -274,13 +364,7 @@ void KeyboardHostListener::process_mouse_report(uint8_t dev_addr, hid_mouse_repo
    }
  
    lastMouseReport = getMillis();
@@ -300,10 +319,10 @@ index b16b8b60..5e795368 100644
 +  mouseAccY += report->y;
  }
 diff --git a/src/config_utils.cpp b/src/config_utils.cpp
-index da60577b..d09059e0 100644
+index da60577b..efb39b0a 100644
 --- a/src/config_utils.cpp
 +++ b/src/config_utils.cpp
-@@ -1335,10 +1335,15 @@ void ConfigUtils::initUnsetPropertiesWithDefaults(Config& config)
+@@ -1335,10 +1335,17 @@ void ConfigUtils::initUnsetPropertiesWithDefaults(Config& config)
      INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyButtonR3, KEY_BUTTON_R3);
      INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyButtonA1, KEY_BUTTON_A1);
      INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions.mapping, keyButtonA2, KEY_BUTTON_A2);
@@ -316,14 +335,16 @@ index da60577b..d09059e0 100644
      INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseRight, 0);
      INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseSensitivity, KEYBOARD_HOST_MOUSE_SENSITIVITY);
 +    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseDeadzone, KEYBOARD_HOST_MOUSE_DEADZONE);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseCurve, KEYBOARD_HOST_MOUSE_CURVE);
++    INIT_UNSET_PROPERTY(config.addonOptions.keyboardHostOptions, mouseSmoothing, KEYBOARD_HOST_MOUSE_SMOOTHING);
  
      // addonOptions.focusModeOptions
      INIT_UNSET_PROPERTY(config.addonOptions.focusModeOptions, enabled, !!FOCUS_MODE_ENABLED);
 diff --git a/src/webconfig.cpp b/src/webconfig.cpp
-index e37c3f3d..b202a2b1 100644
+index e37c3f3d..7a0b1272 100644
 --- a/src/webconfig.cpp
 +++ b/src/webconfig.cpp
-@@ -2279,10 +2279,15 @@ std::string setAddonOptions()
+@@ -2279,10 +2279,17 @@ std::string setAddonOptions()
      docToValue(keyboardHostOptions.mapping.keyButtonA2, doc, "keyboardHostMap", "A2");
      docToValue(keyboardHostOptions.mapping.keyButtonA3, doc, "keyboardHostMap", "A3");
      docToValue(keyboardHostOptions.mapping.keyButtonA4, doc, "keyboardHostMap", "A4");
@@ -336,10 +357,12 @@ index e37c3f3d..b202a2b1 100644
      docToValue(keyboardHostOptions.mouseRight, doc, "keyboardHostMouseRight");
      docToValue(keyboardHostOptions.mouseSensitivity, doc, "keyboardHostMouseSensitivity");
 +    docToValue(keyboardHostOptions.mouseDeadzone, doc, "keyboardHostMouseDeadzone");
++    docToValue(keyboardHostOptions.mouseCurve, doc, "keyboardHostMouseCurve");
++    docToValue(keyboardHostOptions.mouseSmoothing, doc, "keyboardHostMouseSmoothing");
      docToValue(keyboardHostOptions.movementMode, doc, "keyboardHostMouseMovement");
  
      GamepadUSBHostOptions& gamepadUSBHostOptions = Storage::getInstance().getAddonOptions().gamepadUSBHostOptions;
-@@ -2780,10 +2785,15 @@ std::string getAddonOptions()
+@@ -2780,10 +2787,17 @@ std::string getAddonOptions()
      writeDoc(doc, "keyboardHostMap", "A2", keyboardHostOptions.mapping.keyButtonA2);
      writeDoc(doc, "keyboardHostMap", "A3", keyboardHostOptions.mapping.keyButtonA3);
      writeDoc(doc, "keyboardHostMap", "A4", keyboardHostOptions.mapping.keyButtonA4);
@@ -352,11 +375,13 @@ index e37c3f3d..b202a2b1 100644
      writeDoc(doc, "keyboardHostMouseRight", keyboardHostOptions.mouseRight);
      writeDoc(doc, "keyboardHostMouseSensitivity", keyboardHostOptions.mouseSensitivity);
 +    writeDoc(doc, "keyboardHostMouseDeadzone", keyboardHostOptions.mouseDeadzone);
++    writeDoc(doc, "keyboardHostMouseCurve", keyboardHostOptions.mouseCurve);
++    writeDoc(doc, "keyboardHostMouseSmoothing", keyboardHostOptions.mouseSmoothing);
      writeDoc(doc, "keyboardHostMouseMovement", keyboardHostOptions.movementMode);
  
      const GamepadUSBHostOptions& gamepadUSBHostOptions = Storage::getInstance().getAddonOptions().gamepadUSBHostOptions;
 diff --git a/www/src/Addons/Keyboard.tsx b/www/src/Addons/Keyboard.tsx
-index 9c8a6aec..7e60fa89 100644
+index 9c8a6aec..afa26d78 100644
 --- a/www/src/Addons/Keyboard.tsx
 +++ b/www/src/Addons/Keyboard.tsx
 @@ -12,6 +12,7 @@ import { baseButtonMappings } from '../Services/WebApi';
@@ -367,23 +392,27 @@ index 9c8a6aec..7e60fa89 100644
  import { AddonPropTypes } from '../Pages/AddonsConfigPage';
  
  export const keyboardScheme = {
-@@ -41,6 +42,7 @@ export const keyboardScheme = {
+@@ -41,6 +42,9 @@ export const keyboardScheme = {
  			BUTTON_MASKS_OPTIONS,
  		),
  	keyboardHostMouseSensitivity: yup.number().required().min(1).max(100),
 +	keyboardHostMouseDeadzone: yup.number().required().min(0).max(60),
++	keyboardHostMouseCurve: yup.number().required().min(20).max(200),
++	keyboardHostMouseSmoothing: yup.number().required().min(0).max(100),
  	keyboardHostMouseMovement: yup.string().required().oneOf(['0', '1', '2']),
  };
  
-@@ -51,6 +53,7 @@ export const keyboardState = {
+@@ -51,6 +55,9 @@ export const keyboardState = {
  	keyboardHostMouseRight: 0,
  	KeyboardHostAddonEnabled: 0,
  	keyboardHostMouseSensitivity: 0,
 +	keyboardHostMouseDeadzone: 20,
++	keyboardHostMouseCurve: 70,
++	keyboardHostMouseSmoothing: 70,
  	keyboardHostMouseMovement: 0,
  };
  
-@@ -81,7 +84,7 @@ const Keyboard = ({
+@@ -81,7 +88,7 @@ const Keyboard = ({
  
  	const handleKeyChange = (values, setFieldValue) => (value, button) => {
  		const newMappings = { ...values.keyboardHostMap };
@@ -392,7 +421,7 @@ index 9c8a6aec..7e60fa89 100644
  		setFieldValue('keyboardHostMap', newMappings);
  	};
  
-@@ -124,6 +127,39 @@ const Keyboard = ({
+@@ -124,6 +131,39 @@ const Keyboard = ({
  						/>
  					</div>
  				</Row>
@@ -432,7 +461,7 @@ index 9c8a6aec..7e60fa89 100644
  				<Row className="mb-3">
  					<p>{t('AddonsConfig:keyboard-host-mouse-header-text')}</p>
  					<div className="col-sm-12 col-md-6 col-lg-2 mb-2">
-@@ -189,6 +225,18 @@ const Keyboard = ({
+@@ -189,6 +229,42 @@ const Keyboard = ({
  							onChange={handleChange}
  						/>
  					</div>
@@ -448,14 +477,38 @@ index 9c8a6aec..7e60fa89 100644
 +							onChange={handleChange}
 +						/>
 +					</div>
++					<div className="col-sm-12 mb-2">
++						<Form.Label>{`${t('AddonsConfig:keyboard-host-mouse-curve')}: ${values.keyboardHostMouseCurve}%`}</Form.Label>
++						<Form.Range
++							name="keyboardHostMouseCurve"
++							id={`keyboardHostMouseCurve`}
++							min={20}
++							max={200}
++							step={1}
++							value={values.keyboardHostMouseCurve}
++							onChange={handleChange}
++						/>
++					</div>
++					<div className="col-sm-12 mb-2">
++						<Form.Label>{`${t('AddonsConfig:keyboard-host-mouse-smoothing')}: ${values.keyboardHostMouseSmoothing}%`}</Form.Label>
++						<Form.Range
++							name="keyboardHostMouseSmoothing"
++							id={`keyboardHostMouseSmoothing`}
++							min={0}
++							max={100}
++							step={1}
++							value={values.keyboardHostMouseSmoothing}
++							onChange={handleChange}
++						/>
++					</div>
  					<div className="col-sm-12 mb-2">
  						<Form.Label>
  							{t('AddonsConfig:keyboard-host-mouse-movement')}
 diff --git a/www/src/Locales/en/AddonsConfig.jsx b/www/src/Locales/en/AddonsConfig.jsx
-index 356a6a01..dc38903a 100644
+index 356a6a01..dbfd5150 100644
 --- a/www/src/Locales/en/AddonsConfig.jsx
 +++ b/www/src/Locales/en/AddonsConfig.jsx
-@@ -142,10 +142,16 @@ export default {
+@@ -142,10 +142,18 @@ export default {
  	'keyboard-host-header-text': 'Keyboard/Mouse Host Configuration',
  	'keyboard-host-sub-header-text': 'Keyboard Buttons',
  	'keyboard-host-mouse-header-text': 'Mouse Buttons',
@@ -468,6 +521,8 @@ index 356a6a01..dc38903a 100644
  	'keyboard-host-middle-mouse': 'Middle',
  	'keyboard-host-right-mouse': 'Right',
  	'keyboard-host-mouse-sensitivity': 'Mouse Sensitivity',
++	'keyboard-host-mouse-curve': 'Mouse Curve (100 = linear, lower = more response to small movements)',
++	'keyboard-host-mouse-smoothing': 'Mouse Smoothing (0 = fastest, higher = smoother)',
 +	'keyboard-host-mouse-deadzone': 'Mouse Dead Zone Offset (set to match the game dead zone)',
  	'keyboard-host-mouse-movement': 'Mouse Movement',
  	'keyboard-host-mouse-movement-none': 'None',

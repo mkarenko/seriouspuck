@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  host-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Check formatting
+        run: |
+          sudo apt-get install -y clang-format
+          clang-format --dry-run --Werror $(git ls-files 'firmware/*.cpp' 'firmware/*.hpp' 'tests/*.cpp' 'tests/*.hpp')

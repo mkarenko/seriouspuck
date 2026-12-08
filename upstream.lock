@@ -1,0 +1,5 @@
+# Pinned upstream commits. Single source of truth: README, docs and tools/clone-upstream.sh read this file.
+# name  url  commit  human-readable version
+GP2040-CE  https://github.com/OpenStickCommunity/GP2040-CE.git  069d3108216c50f704601177e7cf850760ece68d  v0.7.12-117
+OpenPuck   https://github.com/safijari/openpuck.git             512a406e4749ee31b8887f57ad2f9160d89e9e80  0.9.68
+pico-sdk   https://github.com/raspberrypi/pico-sdk.git          079c6f39023649b154152db30f1d781e884879bc  2.3.1

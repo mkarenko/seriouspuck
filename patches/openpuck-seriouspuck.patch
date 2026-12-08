@@ -1,0 +1,71 @@
+diff --git a/OpenPuck/OpenPuck.ino b/OpenPuck/OpenPuck.ino
+index 17c32db..5615c5e 100644
+--- a/OpenPuck/OpenPuck.ino
++++ b/OpenPuck/OpenPuck.ino
+@@ -43,6 +43,9 @@ using namespace Adafruit_LittleFS_Namespace;
+ #include "fault_diag.h"
+ #include "fw_update.h"
+ #include "usb_tx.h"
++#if SERIOUSPUCK
++#include "seriouspuck_link.h" // SeriousPuck: UART output to the RP2040 (GP2040-CE)
++#endif
+ #include <stdio.h>
+ 
+ #if CFG_TUD_HID < 4
+@@ -328,6 +331,9 @@ void setup()
+ 	// Flash black box: at ~6s of loop stall (2s before the WDT reset) dump both tasks' stacked PCs + vitals
+ 	// to a reserved flash page -- the post-mortem channel that survives even the boards that wipe .noinit.
+ 	faultDiagBlackBoxArm();
++#if SERIOUSPUCK
++	spLinkBegin();
++#endif
+ }
+ 
+ // loop-timing diagnostics: poll rate is capped by loop ITERATION time (pacing wants 4000us but the poll only
+@@ -383,6 +389,9 @@ void loop()
+ 	t = micros();
+ 	faultDiagSetStage(4);
+ 	rfLinkTask();
++#if SERIOUSPUCK
++	spLinkTask();
++#endif
+ 	acc[4] += (uint32_t)(micros() - t);
+ 	t = micros();
+ 	faultDiagSetStage(5);
+@@ -431,6 +440,9 @@ void loop()
+ 	rfDiagTask();
+ 	faultDiagSetStage(4);
+ 	rfLinkTask();
++#if SERIOUSPUCK
++	spLinkTask();
++#endif
+ 	faultDiagSetStage(5);
+ 	hapticTask();
+ 	faultDiagSetStage(6);
+diff --git a/OpenPuck/fw_update.cpp b/OpenPuck/fw_update.cpp
+index 39c9796..3a57490 100644
+--- a/OpenPuck/fw_update.cpp
++++ b/OpenPuck/fw_update.cpp
+@@ -11,7 +11,10 @@
+ // 0x26000-0xED000, internal LittleFS 0xED000-0xF4000, bootloader 0xF4000+, its settings page at 0xFF000.
+ // We manage the TOP of the app region: the meta/commit page at 0xEC000 and the staged image right below it,
+ // growing downward. Nothing outside [APP_BASE, 0xED000) is ever written except FWUP_BL_SETTINGS (see apply).
++// Overridable: boards whose bootloader carries S140 7.x (e.g. Seeed XIAO nRF52840) start the app at 0x27000.
++#ifndef FWUP_APP_BASE
+ #define FWUP_APP_BASE 0x26000UL
++#endif
+ #define FWUP_APP_END 0xED000UL
+ #define FWUP_META 0xEC000UL
+ // internal LittleFS (cfg.bin + bonds.bin) sits between the app region and the bootloader; wiped whole by the
+@@ -25,8 +28,11 @@
+ // journal end (0x88000) and staging. This keeps both update source and target
+ // disjoint from learned RF history.
+ #define FWUP_MAX_IMG (RF_CHANNEL_JOURNAL_BASE - FWUP_APP_BASE)
++// The cap check is for the default 0x26000 base; with a 0x27000 base (S140 7.x) the cap is 4 KiB smaller.
++#if FWUP_APP_BASE == 0x26000UL
+ static_assert(FWUP_MAX_IMG == 0x60000UL,
+ 	      "RF journal layout changed the WebUSB application cap");
++#endif
+ static_assert(RF_CHANNEL_JOURNAL_END <=
+ 		      ((FWUP_META - FWUP_MAX_IMG) & ~(FWUP_PAGE - 1UL)),
+ 	      "RF journal overlaps staged WebUSB firmware storage");
